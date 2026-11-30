@@ -32,3 +32,13 @@ of them is present without an exact id, no declaration of the run gets a key, be
 in none. In a normal project all of them come from `Init`, so this adds no invalidation. A forged `.olean` or a
 `prelude` module earlier on `LEAN_PATH` can replace them, and the key follows whatever the run imported. A toolchain
 change that alters one of them changes every key, which is the intended behavior.
+
+## Auditing a new Lean release
+
+`test/audit_builtins.py` checks that `IncCheck/Key.lean` (`kernelBuiltins`) matches the table above, and when given a
+Lean checkout (`python3 test/audit_builtins.py /path/to/lean4`) scans `src/kernel/` and `src/Lean/Expr.lean` for any
+new constant-name lookups, `extern "C"` hooks, or `getenv` reads (such as `LEAN_NAT_MAX_SIZE`).
+
+`IncCheck/Replay.lean` also binds `@[extern "lean_environment_add"]` (`Lean.Kernel.Environment.add` in
+`src/kernel/environment.cpp` / `src/Lean/Environment.lean`). That ABI has been unchanged across Lean `v4.34.1` through
+`v4.37.0-rc1`; if upstreaming into `lean4`, it can be replaced by a direct internal call.
