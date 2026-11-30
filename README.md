@@ -60,10 +60,12 @@ rejects something, and 2 for usage errors.
 | `--store FILE` | Use `FILE` as the verdict store instead of `.lake/leanchecker-inc/verdicts.bin`. |
 | `--no-store` | Check every declaration, and neither read nor write a store. |
 | `--no-record` | Read the store but do not add new verdicts. |
+| `--prune` | After a full run succeeds, rewrite the store and id cache to keep only verdicts and modules live in this run. |
 | `--id-cache FILE` | Use `FILE` as the id cache instead of `.lake/leanchecker-inc/ids.bin`. |
 | `--no-id-cache` | Hash every declaration again. The keys are the same as with the cache. |
-| `-j N`, `--threads N` | Read and hash `.olean` files with `N` threads (default: all hardware threads). |
-| `--shard I/N` | Check only the modules whose import index is `I` mod `N`, and assume the verdicts of the rest. Run all `N` shards, possibly on different machines, then one run without `--shard` with their stores concatenated: the project is checked when that run accepts. |
+| `-j N`, `--threads N` | Read and hash `.olean` files and replay declarations into the kernel with `N` threads (default: all hardware threads). |
+| `--shard I/N` | Check only shard `I` of `N` (a weight-balanced partition of modules), and assume the verdicts of the rest. Run all `N` shards, possibly on different machines, then one run without `--shard` with their stores concatenated: the project is checked when that run accepts. |
+| `--check-modules FILE` | Check only the modules listed in `FILE` (one per line) and assume the rest; imports only their closure when no `MODULE` is given. |
 | `-q`, `--quiet` | Print only the result. |
 | `--log-checked FILE` | Write the names of the declarations the kernel checked, and `inductive T` for each inductive block. |
 | `--dump-keys FILE` | Write every check key as `name hex` lines. |
@@ -97,7 +99,7 @@ jobs:
           path: .lake/leanchecker-inc
           key: leanchecker-inc-${{ hashFiles('lean-toolchain') }}-${{ github.sha }}
           restore-keys: leanchecker-inc-${{ hashFiles('lean-toolchain') }}-
-      - run: lake exe leanchecker-inc ${{ github.event_name == 'schedule' && '--no-store' || '' }}
+      - run: lake exe leanchecker-inc ${{ github.event_name == 'schedule' && '--no-store' || (github.ref == 'refs/heads/main' && github.event_name == 'push' && '--prune' || '') }}
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/cache/save@v4
         with:
@@ -135,8 +137,8 @@ and id caches written by older versions are ignored, because every key and the c
 
 ## Limitations
 
-- **The first run costs a full check.** On Mathlib that is 23 to 35 minutes, depending on other load, and up to 8 GB
-  of memory. The kernel runs on one thread.
+- **The first run costs a full check.** On Mathlib that is 23 to 35 minutes on one thread, depending on other load,
+  and up to 8 GB of memory. With `-j` (default: all hardware threads), kernel replay runs across threads in parallel.
 - **Every run imports everything.** On Mathlib a run with nothing to check still takes 16 to 28 seconds and 7.5 GB,
   mostly to import Mathlib and read and hash its `.olean` files.
 - **It must match the project's Lean version exactly.** It reads `.olean` files and calls Lean's kernel.
@@ -170,8 +172,8 @@ python3 test/scenarios.py            # edits to test/toy (add --id-cache to use 
 ```
 
 - **`inc-key-props`** changes one real declaration of `Init` at a time. It checks that exactly the keys the reference
-  graph predicts change. That is thousands for a changed definition, statement, level or constructor, every key for a
-  constant the kernel uses by name, only the theorem itself for a changed proof, and none for binder names or `mdata`.
+  graph predicts change. That is thousands for a changed definition, statement, level, constructor or `mdata`, every
+  key for a constant the kernel uses by name, only the theorem itself for a changed proof, and none for binder names.
 - **`attacks.py`** checks that forged `.olean` files are rejected, compares with the toolchain's `leanchecker
   --fresh`, and shows that a poisoned store is trusted while `--no-store` rejects.
 - **`scenarios.py`** edits a small project and checks which declarations reach the kernel: none after an unchanged

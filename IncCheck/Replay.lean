@@ -7,16 +7,20 @@ import Lean
 /-!
 # Incremental replay
 
-The same replay as `Lean.Kernel.Environment.replay`, with one change in `addDecl`. An axiom, definition, theorem or
-opaque whose check key is in the verdict store is added with `addDeclWithoutChecking`. Every other declaration goes
-to the kernel as before. Inductive types and quotients always do: the kernel checks and generates them even on the
-unchecked path. Constructors and recursors are still compared with the ones the kernel generates.
+The same replay as `Lean.Kernel.Environment.replay`, with a pre-pass in `replay` that skips the kernel for stored
+verdicts. Safe axioms, definitions, theorems and opaques whose check key is in the store, and eligible inductive blocks
+(types, constructors and recursors) whose block key is in the store, are inserted via `kernelAdd`
+(`lean_environment_add`). That pre-pass is the only place that skips the kernel; everything else (including quotients
+and unskippable or uncached inductive blocks) goes to the kernel in dependency order, with constructors and recursors
+of checked blocks compared against what the kernel generates.
 
 Check keys leave a theorem's proof out of the keys of its users. The kernel can still read a proof while checking a
 user: `Quot.lift` reduces its major premise with full `whnf`, and over a quotient in `Prop` that premise can be a theorem
 (`src/kernel/quot.h`). So the replay turns on the kernel's diagnostics, which record every constant whose value the
 kernel reads (`unfold_definition_core` in `src/kernel/type_checker.cpp`), and stores no verdict for a declaration or an
-inductive block whose check read a theorem. Those are checked again in every run.
+inductive block whose check read a theorem. Those are checked again in every run. When a kernel check rejects because a
+proof-reading check missed a constant inside a skipped theorem's proof, `addChecked` / `replayDeep` makes everything
+transitively referenced (proofs included) present and retries once.
 -/
 
 open Lean Kernel
@@ -43,6 +47,10 @@ structure Context where
   store : Std.HashSet ByteArray
   /-- The block of each inductive type whose members all have exact keys. -/
   blocks : Std.HashMap Name InductiveBlock := {}
+  /-- Cooperative cancellation flag set when a sibling parallel worker rejects a declaration. -/
+  abort? : Option (IO.Ref Bool) := none
+
+private def abortedSentinel : String := "__INCCHECK_ABORTED__"
 
 structure State where
   env : Kernel.Environment
@@ -93,8 +101,10 @@ def readAProof (env : Kernel.Environment) : M Bool := do
 only place that skips the kernel. Returns whether the kernel read a theorem's proof while checking it, in which case no
 verdict for it may be stored. -/
 def addDecl (name : Name) (d : Declaration) : M Bool := do
-  let single := d matches .axiomDecl _ | .defnDecl _ | .thmDecl _ | .opaqueDecl _
   let ctx ← read
+  if let some flag := ctx.abort? then
+    if ← flag.get then throw <| .userError abortedSentinel
+  let single := d matches .axiomDecl _ | .defnDecl _ | .thmDecl _ | .opaqueDecl _
   let key? := if single then ctx.keys[name]? else none
   match (← get).env.resetDiag.addDeclCore 0 0 d (cancelTk? := none) with
   | .ok env =>
@@ -135,7 +145,8 @@ more. The replay does not walk the proofs of constants already present, so a che
 with a stored verdict (`readAProof`) can miss a constant that proof names. `--fresh` has all of them by then. -/
 partial def addChecked (name : Name) (d : Declaration) : M Bool := do
   try addDecl name d
-  catch _ =>
+  catch ex =>
+    if ex.toString == abortedSentinel then throw ex
     replayDeep name
     addDecl name d
 
@@ -227,6 +238,7 @@ partial def replayConstant (name : Name) : M Unit := do
           discard <| addDecl name (Declaration.quotDecl)
         modify fun s => { s with pending := s.pending.erase name }
       catch ex =>
+        if ex.toString == abortedSentinel then throw ex
         throw <| .userError s!"while replaying declaration '{name}':\n{ex}"
 
 partial def replayConstants (names : NameSet) : M Unit := do
@@ -250,11 +262,8 @@ def checkPostponedRecursors : M Unit := do
 end Replay
 
 open Replay in
-/-- Replay `newConstants` into `env`. Returns the final state, whose `accepted` keys are valid verdicts only because
-the whole replay, including the constructor and recursor comparison, succeeded. -/
-def replay (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
-    (store : Std.HashSet ByteArray) (env : Kernel.Environment) (blocks : Std.HashMap Name InductiveBlock := {}) :
-    IO State := do
+/-- Validate that every constant is stored under its own name and return the safe, non-partial names. -/
+def collectSafe (newConstants : Std.HashMap Name ConstantInfo) : IO NameSet := do
   let mut remaining : NameSet := ∅
   for (n, ci) in newConstants.toList do
     -- Constructors and recursors are checked by their own name after replay, so an entry
@@ -263,19 +272,25 @@ def replay (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Na
       throw <| .userError s!"declaration '{ci.name}' is stored under the name '{n}'"
     if !ci.isUnsafe && !ci.isPartial then
       remaining := remaining.insert n
-  -- First insert everything with a stored verdict, without walking its references: a stored verdict was recorded with
-  -- the content of everything it refers to, so the order does not matter, and walking every proof term to find its
-  -- references would cost as much as the rest of the run. The usual replay then handles what is left.
+  return remaining
+
+/-- Insert declarations and eligible inductive blocks whose key is in `store` without invoking the kernel.
+This pre-pass is the only place that skips the kernel. -/
+def prePass (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
+    (store : Std.HashSet ByteArray) (env : Kernel.Environment) (remaining : NameSet)
+    (blocks : Std.HashMap Name InductiveBlock) : Kernel.Environment × NameSet × Nat × Nat := Id.run do
   let mut env := env
+  let mut rem := remaining
   let mut skipped := 0
   let mut skippedBlocks := 0
-  for (n, ci) in newConstants do
-    unless remaining.contains n do continue
+  for n in remaining do
+    unless rem.contains n do continue
+    let some ci := newConstants[n]? | continue
     match ci with
     | .axiomInfo _ | .defnInfo _ | .thmInfo _ | .opaqueInfo _ =>
       if keys[n]?.any store.contains then
         env := kernelAdd env ci
-        remaining := remaining.erase n
+        rem := rem.erase n
         skipped := skipped + 1
     | .inductInfo v =>
       let some block := blocks[n]? | continue
@@ -286,13 +301,50 @@ def replay (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Na
         | _ => acc
       let recursors := block.recursors.toList.filterMap fun r => newConstants[r]?
       let members := types ++ ctors ++ recursors
-      unless types.length == v.all.length && members.all (remaining.contains ·.name) do continue
+      unless types.length == v.all.length && members.all (rem.contains ·.name) do continue
       env := members.foldl kernelAdd env
-      remaining := members.foldl (fun r c => r.erase c.name) remaining
+      rem := members.foldl (fun r c => r.erase c.name) rem
       skippedBlocks := skippedBlocks + 1
     | _ => pure ()
+  return (env, rem, skipped, skippedBlocks)
+
+private def countSkipped (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
+    (store : Std.HashSet ByteArray) (remaining : NameSet) (blocks : Std.HashMap Name InductiveBlock) :
+    Nat × Nat := Id.run do
+  if store.isEmpty then return (0, 0)
+  let mut rem := remaining
+  let mut skipped := 0
+  let mut skippedBlocks := 0
+  for n in remaining do
+    unless rem.contains n do continue
+    let some ci := newConstants[n]? | continue
+    match ci with
+    | .axiomInfo _ | .defnInfo _ | .thmInfo _ | .opaqueInfo _ =>
+      if keys[n]?.any store.contains then
+        rem := rem.erase n
+        skipped := skipped + 1
+    | .inductInfo v =>
+      let some block := blocks[n]? | continue
+      unless v.all.head? == some n && store.contains block.key do continue
+      let types := v.all.filterMap fun t => newConstants[t]?
+      let ctors := types.foldl (init := []) fun acc c => match c with
+        | .inductInfo tv => acc ++ tv.ctors.filterMap fun c => newConstants[c]?
+        | _ => acc
+      let recursors := block.recursors.toList.filterMap fun r => newConstants[r]?
+      let members := types ++ ctors ++ recursors
+      unless types.length == v.all.length && members.all (rem.contains ·.name) do continue
+      rem := members.foldl (fun r c => r.erase c.name) rem
+      skippedBlocks := skippedBlocks + 1
+    | _ => pure ()
+  return (skipped, skippedBlocks)
+
+open Replay in
+def replayFrom (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
+    (store : Std.HashSet ByteArray) (env : Kernel.Environment) (remaining : NameSet)
+    (skipped skippedBlocks : Nat) (blocks : Std.HashMap Name InductiveBlock := {})
+    (abort? : Option (IO.Ref Bool) := none) : IO State := do
   let (_, s) ← StateRefT'.run (s := { env := env.enableDiag true, remaining, skipped, skippedBlocks }) do
-    ReaderT.run (r := { newConstants, keys, store, blocks }) do
+    ReaderT.run (r := { newConstants, keys, store, blocks, abort? }) do
       replayConstant ``String.ofList
       replayConstant ``Char.ofNat
       for n in remaining do
@@ -300,5 +352,95 @@ def replay (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Na
       checkPostponedConstructors
       checkPostponedRecursors
   return s
+
+open Replay in
+/-- Replay `newConstants` into `env`. Returns the final state, whose `accepted` keys are valid verdicts only because
+the whole replay, including the constructor and recursor comparison, succeeded. -/
+def replay (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
+    (store : Std.HashSet ByteArray) (env : Kernel.Environment) (blocks : Std.HashMap Name InductiveBlock := {}) :
+    IO State := do
+  let remaining ← collectSafe newConstants
+  let (env, remaining, skipped, skippedBlocks) := prePass newConstants keys store env remaining blocks
+  replayFrom newConstants keys store env remaining skipped skippedBlocks blocks
+
+private def dedupNames (arrs : Array (Array Name)) : Array Name := Id.run do
+  let mut seen : NameSet := {}
+  let mut out : Array Name := #[]
+  for a in arrs do
+    for n in a do
+      unless seen.contains n do
+        seen := seen.insert n
+        out := out.push n
+  return out
+
+open Replay in
+/-- Replay `newConstants` across parallel `IO.asTask` workers, each assuming `workerAssumed[i]` and checking the rest,
+followed by a single-threaded completion pass over `store ∪ ⋃ accepted`. -/
+def replayParallel (newConstants : Std.HashMap Name ConstantInfo) (keys : Std.HashMap Name ByteArray)
+    (store : Std.HashSet ByteArray) (blocks : Std.HashMap Name InductiveBlock)
+    (workerAssumed : Array (Std.HashSet ByteArray)) (shareBase : Bool) : IO State := do
+  let allSafe ← collectSafe newConstants
+  let abortRef ← IO.mkRef false
+  let (baseEnv?, baseRemaining, baseSkipped, baseSkippedBlocks) ←
+    if shareBase then
+      let (bEnv, bRem, bSk, bSkB) := prePass newConstants keys store (← mkEmptyEnvironment).toKernelEnv allSafe blocks
+      pure (some bEnv, bRem, bSk, bSkB)
+    else
+      let (sk, skB) := countSkipped newConstants keys store allSafe blocks
+      pure (none, allSafe, sk, skB)
+  let workerEnvs ← if baseEnv?.isSome then pure #[] else
+    workerAssumed.mapM fun _ => do pure (← mkEmptyEnvironment).toKernelEnv
+  let mut tasks : Array (Task (Except IO.Error State)) := #[]
+  for h : i in [0:workerAssumed.size] do
+    let assumed := workerAssumed[i]
+    let task ← IO.asTask (prio := .dedicated) do
+      try
+        if let some bEnv := baseEnv? then
+          let (wEnv, wRem, _, _) := prePass newConstants keys assumed bEnv baseRemaining blocks
+          replayFrom newConstants keys assumed wEnv wRem 0 0 blocks (some abortRef)
+        else
+          let wStore := assumed.fold (init := store) (·.insert ·)
+          let wEnv ← if hEnv : i < workerEnvs.size then pure workerEnvs[i] else pure (← mkEmptyEnvironment).toKernelEnv
+          let (wEnv, wRem, _, _) := prePass newConstants keys wStore wEnv allSafe blocks
+          replayFrom newConstants keys wStore wEnv wRem 0 0 blocks (some abortRef)
+      catch e =>
+        unless e.toString == abortedSentinel do
+          abortRef.set true
+        throw e
+    tasks := tasks.push task
+  -- Always join every worker before throwing so no background thread outlives `withImportModules`.
+  let mut workerStates : Array State := #[]
+  let mut firstErr : Option IO.Error := none
+  for t in tasks do
+    match t.get with
+    | .ok st => workerStates := workerStates.push st
+    | .error e =>
+      let replace := match firstErr with
+        | none => true
+        | some prev => prev.toString == abortedSentinel && e.toString != abortedSentinel
+      if replace then
+        firstErr := some e
+  if let some e := firstErr then
+    throw e
+  let mergedStore := workerStates.foldl (init := store) fun s ws =>
+    ws.accepted.foldl (·.insert ·) s
+  let comp ← replay newConstants keys mergedStore (← mkEmptyEnvironment).toKernelEnv blocks
+  let mut accepted := #[]
+  for ws in workerStates do
+    accepted := accepted ++ ws.accepted
+  accepted := accepted ++ comp.accepted
+  let checkedNames := dedupNames (workerStates.map (·.checkedNames) |>.push comp.checkedNames)
+  let checkedBlocks := dedupNames (workerStates.map (·.checkedBlocks) |>.push comp.checkedBlocks)
+  let readProofs := dedupNames (workerStates.map (·.readProofs) |>.push comp.readProofs)
+  let quots := comp.checked - comp.checkedNames.size - comp.checkedBlocks.size
+  let checked := checkedNames.size + checkedBlocks.size + quots
+  return { comp with
+    checked
+    skipped := baseSkipped
+    skippedBlocks := baseSkippedBlocks
+    checkedNames
+    checkedBlocks
+    readProofs
+    accepted }
 
 end IncCheck

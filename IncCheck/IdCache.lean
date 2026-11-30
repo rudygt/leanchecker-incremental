@@ -201,14 +201,17 @@ structure CachedIds where
   reused : Nat
   hashed : Nat
   inexact : Nat
+  pruned : Nat := 0
 
 /-- The ids of every imported constant, reusing the ids of modules that `old` shows unchanged.
 
 Modules are hashed in the order of the references between them, not in import order: a constant generated on demand
 (an equation lemma, a `match` splitter) can be copied into several modules, and the environment takes it from one of
 them, which can come after a module that uses it. Modules that reference each other are hashed together. Every name is
-hashed once, in the module the environment took it from. -/
-def computeIdsCached (env : Environment) (old : IdCache) (threads : Nat := 1) : IO CachedIds := do
+hashed once, in the module the environment took it from. Cached entries in `old` for modules not imported in this run
+are preserved in `cache` unless `prune` is set. -/
+def computeIdsCached (env : Environment) (old : IdCache) (threads : Nat := 1) (prune : Bool := false) :
+    IO CachedIds := do
   let n := env.header.moduleNames.size
   let allDigests ← moduleDigests env.header.moduleNames threads
   let owner (c : Name) : Option Name := (env.getModuleIdxFor? c).map fun j => env.header.moduleNames[j.toNat]!
@@ -283,6 +286,16 @@ def computeIdsCached (env : Environment) (old : IdCache) (threads : Nat := 1) : 
         let mine := (owned.getD m #[]).filterMap fun (c, _) => ids[c]?.map fun i => (c, i.decl, i.interface)
         if let some extDigest := extDigestOf (table[·]?) extRefs then
           cache := cache.insert m { digest := digests[m]!, extRefs, extDigest, ids := mine }
-  return { decls, interfaces := table, cache, reused, hashed, inexact }
+  -- Keep cached entries for modules not imported in this run unless `prune` is set, so checking a subset of a project
+  -- does not wipe the cache for the rest. Modules imported in this run keep only the entries produced above, dropping
+  -- stale entries for any module that could not be cached cleanly.
+  let mut pruned := 0
+  for (m, e) in old do
+    unless digests.contains m do
+      if prune then
+        pruned := pruned + 1
+      else
+        cache := cache.insert m e
+  return { decls, interfaces := table, cache, reused, hashed, inexact, pruned }
 
 end IncCheck

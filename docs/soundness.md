@@ -148,12 +148,21 @@ replay differs from Lean's. Neither can make a run accept what `--fresh` rejects
 
 ## Sharding
 
-`--shard I/N` treats the keys of the modules outside shard `I` as stored, checks the rest, and stores their verdicts.
-A shard's acceptance alone proves nothing. The project is checked when one ordinary run accepts with the stores of all
-shards concatenated: every key it skips was then recorded by some shard's kernel. Each such verdict is a real kernel
-verdict about its own declaration, so the argument above applies unchanged. It needs the cycle check of section 4: a
-cycle split across two shards, `t1 := t2` in one and `t2 := t1` in the other, had each shard assume the other half, and
-the merged run then skipped both. `test/attacks.py` keeps that case.
+`--shard I/N` partitions modules deterministically by estimated weight into `N` shards, treats the keys of the other
+shards as stored, checks the rest, and stores their verdicts. A shard's acceptance alone proves nothing. The project is
+checked when one ordinary run accepts with the stores of all shards concatenated: every key it skips was then recorded
+by some shard's kernel. Each such verdict is a real kernel verdict about its own declaration, so the argument above
+applies unchanged. It needs the cycle check of section 4: a cycle split across two shards, `t1 := t2` in one and
+`t2 := t1` in the other, had each shard assume the other half, and the merged run then skipped both. `test/attacks.py`
+keeps that case.
+
+In-process parallel replay (`-j N`, the default when uncached work exceeds 200 units) uses the same partition-and-assume
+rule across `N` worker tasks sharing the imported environment in memory, followed by a single-threaded completion replay
+over `store ∪ ⋃ accepted`. Verdicts are appended to the store only after all workers and the completion replay succeed.
+
+`--check-modules FILE` uses the same partition-and-assume rule over an explicit subset of modules, importing only their
+closure when no root `MODULE` is given. As with `--shard`, acceptance requires a final full-closure run without
+`--check-modules` (which also sees global proof cycles via `onCycles`).
 
 ## Inductive blocks
 

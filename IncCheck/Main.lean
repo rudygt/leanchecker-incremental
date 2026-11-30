@@ -1,6 +1,7 @@
 import IncCheck.Key
 import IncCheck.Store
 import IncCheck.Replay
+import IncCheck.Shard
 import IncCheck.Sha256
 import IncCheck.IdCache
 
@@ -26,18 +27,21 @@ the verdict store is added without the kernel. After a run in which the kernel a
 are added to the store. Exit code 0: accepted. 1: the kernel rejected something. 2: usage error.
 
 options:
-  --store FILE        verdict store (default: .lake/leanchecker-inc/verdicts.bin)
-  --no-store          check every declaration, and neither read nor write a store
-  --no-record         read the store but do not add verdicts to it
-  --id-cache FILE     cache of declaration ids per module (default: .lake/leanchecker-inc/ids.bin)
-  --no-id-cache       hash every declaration again
-  -j, --threads N     threads for reading and hashing .olean files (default: all hardware threads)
-  --shard I/N         check only shard I of N (modules whose import index is I mod N) and assume the rest.
-                      A shard's result means nothing alone: the project is checked once a run without --shard
-                      accepts with all the shards' stores merged. That run still checks declarations whose
-                      check read a proof, which are never stored.
-  -q, --quiet         print only the result
-  -h, --help          show this text
+  --store FILE          verdict store (default: .lake/leanchecker-inc/verdicts.bin)
+  --no-store            check every declaration, and neither read nor write a store
+  --no-record           read the store but do not add verdicts to it
+  --prune               rewrite the store (and id cache) to keep only live verdicts/modules from this run
+  --id-cache FILE       cache of declaration ids per module (default: .lake/leanchecker-inc/ids.bin)
+  --no-id-cache         hash every declaration again
+  -j, --threads N       threads for hashing .olean files and kernel replay (default: all hardware threads)
+  --shard I/N           check only shard I of N (a weight-balanced partition of modules) and assume the rest.
+                        A shard's result means nothing alone: the project is checked once a run without --shard
+                        accepts with all the shards' stores merged. That run still checks declarations whose
+                        check read a proof, which are never stored.
+  --check-modules FILE  check only modules listed in FILE (one per line) and assume the rest; imports only their
+                        closure when no MODULE is given
+  -q, --quiet           print only the result
+  -h, --help            show this text
 
 diagnostics:
   --log-checked FILE  write the names of the declarations and inductive blocks the kernel checked
@@ -51,6 +55,7 @@ structure Options where
   modules : Array Name := #[]
   store : Option FilePath := some (stateDir / "verdicts.bin")
   record : Bool := true
+  prune : Bool := false
   idCache : Option FilePath := some (stateDir / "ids.bin")
   quiet : Bool := false
   help : Bool := false
@@ -59,7 +64,9 @@ structure Options where
   hashOnly : Bool := false
   /-- Check only shard `i` of `n`, as `(i, n)`. -/
   shard : Option (Nat × Nat) := none
-  /-- Threads for hashing `.olean` files. -/
+  /-- Check only modules listed in this file and assume the rest. -/
+  checkModules : Option FilePath := none
+  /-- Threads for hashing `.olean` files and kernel replay. -/
   threads : Nat := max 1 (System.Platform.Internal.getHardwareConcurrency ()).toNat
 
 def parseArgs : List String → Options → Except String Options
@@ -67,6 +74,7 @@ def parseArgs : List String → Options → Except String Options
   | "--store" :: p :: rest, o => parseArgs rest { o with store := some p }
   | "--no-store" :: rest, o => parseArgs rest { o with store := none }
   | "--no-record" :: rest, o => parseArgs rest { o with record := false }
+  | "--prune" :: rest, o => parseArgs rest { o with prune := true }
   | "--id-cache" :: p :: rest, o => parseArgs rest { o with idCache := some p }
   | "--no-id-cache" :: rest, o => parseArgs rest { o with idCache := none }
   | "-q" :: rest, o | "--quiet" :: rest, o => parseArgs rest { o with quiet := true }
@@ -79,6 +87,7 @@ def parseArgs : List String → Options → Except String Options
       if i < n then parseArgs rest { o with shard := some (i, n) }
       else .error s!"--shard expects I/N with I < N, got {s}"
     | _ => .error s!"--shard expects I/N, got {s}"
+  | "--check-modules" :: p :: rest, o => parseArgs rest { o with checkModules := some p }
   | "-j" :: k :: rest, o | "--threads" :: k :: rest, o => match k.toNat? with
     | some j => parseArgs rest { o with threads := max 1 j }
     | none => .error s!"-j expects a number, got {k}"
@@ -105,14 +114,64 @@ def fmt (n : Nat) : String :=
 
 def secs (ms : Nat) : String := s!"{ms / 1000}.{(ms % 1000) / 100} s"
 
+def readModuleList (path : FilePath) : IO (Array Name) := do
+  let content ← IO.FS.readFile path
+  let mut mods := #[]
+  for raw in content.splitOn "\n" do
+    let line := raw.trimAscii.toString
+    if line.isEmpty || line.startsWith "#" then continue
+    mods := mods.push line.toName
+  if mods.isEmpty then
+    throw <| .userError s!"{path}: module list is empty"
+  return mods
+
+/-- Discover `.olean` (plus `.olean.server` and `.olean.private` when present) on the search path, omitting `.ir` and
+`.ir.sig` files which the kernel never reads. Preserves `SearchPath` precedence (first directory wins). -/
+def discoverOleanArtifacts : IO (NameMap ImportArtifacts) := do
+  let sp ← searchPathRef.get
+  let mut arts : NameMap ImportArtifacts := {}
+  for dir in sp do
+    unless ← dir.isDir do continue
+    let files ← dir.walkDir
+    let mut fileSet : Std.HashSet String := {}
+    let mut oleans : Array FilePath := #[]
+    for f in files do
+      fileSet := fileSet.insert f.toString
+      if f.extension == some "olean" then
+        oleans := oleans.push f
+    for mFile in oleans do
+      if let some mod ← searchModuleNameOfFileName mFile [dir] then
+        unless arts.contains mod do
+          let sFile := OLeanLevel.server.adjustFileName mFile
+          let pFile := OLeanLevel.private.adjustFileName mFile
+          let oleanParts :=
+            if fileSet.contains sFile.toString && fileSet.contains pFile.toString then
+              #[mFile, sFile, pFile]
+            else
+              #[mFile]
+          arts := arts.insert mod (.ofArrays #[oleanParts, #[]])
+  return arts
+
+unsafe def withImportModulesNoIR {α : Type} (imports : Array Import) (opts : Lean.Options)
+    (act : Environment → IO α) (trustLevel : UInt32 := 0) : IO α := do
+  let arts ← discoverOleanArtifacts
+  let env ← importModules (loadExts := false) (arts := arts) imports opts trustLevel
+  try act env finally env.freeRegions
+
 unsafe def run (o : Options) : IO Unit := do
   let say (msg : String) : IO Unit := unless o.quiet do IO.eprintln s!"leanchecker-inc: {msg}"
   initSearchPath (← findSysroot)
-  let modules ← if o.modules.isEmpty then pure #[← rootModule] else pure o.modules
+  let checkModList ← match o.checkModules with
+    | some p => pure (some (← readModuleList p))
+    | none => pure none
+  let modules ←
+    if !o.modules.isEmpty then pure o.modules
+    else if let some ms := checkModList then pure ms
+    else pure #[← rootModule]
   let what := ", ".intercalate (modules.map toString).toList
   say s!"importing {what}"
   let t0 ← IO.monoMsNow
-  Lean.withImportModules (modules.map ({ module := · })) {} fun env => do
+  withImportModulesNoIR (modules.map ({ module := · })) {} fun env => do
     let mut constants : Std.HashMap Name ConstantInfo := {}
     for (n, ci) in env.constants.map₁ do
       constants := constants.insert n ci
@@ -120,8 +179,10 @@ unsafe def run (o : Options) : IO Unit := do
     say s!"{fmt constants.size} constants imported in {secs (t1 - t0)}, computing declaration ids"
     let (decls, refs, inexact) ← match o.idCache with
       | some p =>
-        let c ← computeIdsCached env (← loadIdCache p) o.threads
-        saveIdCache p c.cache
+        let pruneIds := o.prune && o.record && o.shard.isNone && o.checkModules.isNone
+        let c ← computeIdsCached env (← loadIdCache p) o.threads pruneIds
+        if c.hashed > 0 || c.pruned > 0 || !(← p.pathExists) then
+          saveIdCache p c.cache
         say s!"ids: {fmt c.reused} modules reused from the id cache, {fmt c.hashed} hashed"
         pure (c.decls, c.interfaces, c.inexact)
       | none =>
@@ -184,26 +245,43 @@ unsafe def run (o : Options) : IO Unit := do
       | none => pure {}
     -- A shard treats the verdicts of the other shards' declarations as stored. A key counts as assumed only if no
     -- declaration of this shard has it: identical declarations share a key, and each key must be checked somewhere.
-    let (store, assumed) := match o.shard with
-      | none => (store, 0)
-      | some (i, n) =>
-        let inShard (c : Name) : Bool := match env.getModuleIdxFor? c with
-          | some m => m.toNat % n == i
-          | none => i == 0
-        let empty : Std.HashSet ByteArray := {}
-        let mine := keys.fold (init := empty) fun (s : Std.HashSet ByteArray) (c : Name) (k : ByteArray) =>
-          if inShard c then s.insert k else s
-        let mine := blocks.fold (init := mine) fun (s : Std.HashSet ByteArray) (t : Name) (b : InductiveBlock) =>
-          if inShard t then s.insert b.key else s
-        let others := keys.fold (init := empty) fun (s : Std.HashSet ByteArray) (c : Name) (k : ByteArray) =>
-          if inShard c || mine.contains k then s else s.insert k
-        let others := blocks.fold (init := others) fun (s : Std.HashSet ByteArray) (t : Name) (b : InductiveBlock) =>
-          if inShard t || mine.contains b.key then s else s.insert b.key
-        (others.fold (init := store) (·.insert ·), others.size)
-    if let some (i, n) := o.shard then
-      say s!"shard {i}/{n}: assuming {fmt assumed} keys of other shards"
-    say s!"keys computed in {secs (t2 - t1)}, {fmt store.size} stored verdicts, replaying into the kernel"
-    let s ← replay constants keys store (← mkEmptyEnvironment).toKernelEnv blocks
+    let s ← match o.shard, checkModList with
+      | some (i, n), _ =>
+        let modToShard := assignModules env constants keys blocks n
+        let others := assumedKeys constants keys blocks (fun c => modToShard.getD (moduleOf env c) 0 == i) store.contains
+        let shardStore := others.fold (init := store) (·.insert ·)
+        say s!"shard {i}/{n}: assuming {fmt others.size} keys of other shards"
+        say s!"keys computed in {secs (t2 - t1)}, {fmt shardStore.size} stored verdicts, replaying into the kernel"
+        replay constants keys shardStore (← mkEmptyEnvironment).toKernelEnv blocks
+      | none, some ms =>
+        let checkSet := ms.foldl (init := ({} : NameSet)) (·.insert ·)
+        let others := assumedKeys constants keys blocks (fun c => checkSet.contains (moduleOf env c)) store.contains
+        let shardStore := others.fold (init := store) (·.insert ·)
+        say s!"check-modules: checking {fmt checkSet.size} modules, assuming {fmt others.size} keys of other modules"
+        say s!"keys computed in {secs (t2 - t1)}, {fmt shardStore.size} stored verdicts, replaying into the kernel"
+        replay constants keys shardStore (← mkEmptyEnvironment).toKernelEnv blocks
+      | none, none =>
+        let parallelThreshold : Nat := 200
+        let (uncachedUnits, uncachedMods, storedSingle, storedBlocks) := countWork env constants keys blocks store
+        let numWorkers := if o.threads > 1 && uncachedUnits > parallelThreshold then
+          min o.threads (max 1 (uncachedUnits / 50))
+        else 1
+        if numWorkers > 1 then
+          let workerAssumed :=
+            if uncachedMods ≥ numWorkers * 2 then
+              let modToShard := assignModules env constants keys blocks numWorkers store.contains
+              (Array.range numWorkers).map fun i =>
+                assumedKeys constants keys blocks (fun c => modToShard.getD (moduleOf env c) 0 == i) store.contains
+            else
+              let unitToShard := assignUnits constants keys blocks numWorkers store.contains
+              (Array.range numWorkers).map fun i =>
+                assumedKeys constants keys blocks (fun c => unitToShard.getD c 0 == i) store.contains
+          let shareBase := !store.isEmpty && uncachedUnits * 20 < storedSingle + storedBlocks
+          say s!"keys computed in {secs (t2 - t1)}, {fmt store.size} stored verdicts, replaying into the kernel ({numWorkers} threads)"
+          replayParallel constants keys store blocks workerAssumed shareBase
+        else
+          say s!"keys computed in {secs (t2 - t1)}, {fmt store.size} stored verdicts, replaying into the kernel"
+          replay constants keys store (← mkEmptyEnvironment).toKernelEnv blocks
     let t3 ← IO.monoMsNow
     unless s.readProofs.isEmpty do
       say s!"{fmt s.readProofs.size} checks read a theorem's proof, so their verdicts are not stored \
@@ -215,13 +293,34 @@ unsafe def run (o : Options) : IO Unit := do
     -- Declarations with identical content share a key, so keep each new key once.
     let (newKeys, _) := s.accepted.foldl (init := (#[], store)) fun (acc, seen) k =>
       if seen.contains k then (acc, seen) else (acc.push k, seen.insert k)
+    let mut storeMsg := ""
     if recorded then
-      if let some p := o.store then appendStore p newKeys
+      if let some p := o.store then
+        if o.prune then
+          let allAccepted := s.accepted.foldl (init := store) (·.insert ·)
+          let mut keptKeys : Array ByteArray := #[]
+          let mut keptSeen : Std.HashSet ByteArray := {}
+          for (c, ci) in constants do
+            if ci.isUnsafe || ci.isPartial then continue
+            let k? :=
+              if isSingleDecl ci then keys[c]?
+              else match ci with
+                | .inductInfo v => if v.all.head? == some c then blocks[c]?.map (·.key) else none
+                | _ => none
+            if let some k := k? then
+              if allAccepted.contains k && !keptSeen.contains k then
+                keptSeen := keptSeen.insert k
+                keptKeys := keptKeys.push k
+          writeStore p keptKeys
+          let pruned := store.size + newKeys.size - keptKeys.size
+          storeMsg := s!"; {fmt keptKeys.size} verdicts stored ({fmt pruned} pruned)"
+        else
+          appendStore p newKeys
+          storeMsg := s!"; {fmt newKeys.size} new verdicts stored"
     IO.println s!"{what}: accepted. The kernel checked {fmt s.checkedNames.size} definitions and theorems and \
       {fmt s.checkedBlocks.size} inductive blocks \
       (and {fmt (s.checked - s.checkedNames.size - s.checkedBlocks.size)} quotient declarations), and skipped {fmt s.skipped} declarations and \
-      {fmt s.skippedBlocks} inductive blocks with stored verdicts\
-      {if recorded then s!"; {fmt newKeys.size} new verdicts stored" else ""} ({secs (t3 - t0)})."
+      {fmt s.skippedBlocks} inductive blocks with stored verdicts{storeMsg} ({secs (t3 - t0)})."
 
 end IncCheck.Cli
 
@@ -235,6 +334,15 @@ unsafe def main (args : List String) : IO UInt32 := do
     if o.help then
       IO.println help
       return 0
+    if o.prune && o.shard.isSome then
+      IO.eprintln "leanchecker-inc: --prune cannot be used with --shard\nRun with --help for usage."
+      return 2
+    if o.prune && o.checkModules.isSome then
+      IO.eprintln "leanchecker-inc: --prune cannot be used with --check-modules\nRun with --help for usage."
+      return 2
+    if o.shard.isSome && o.checkModules.isSome then
+      IO.eprintln "leanchecker-inc: --shard cannot be used with --check-modules\nRun with --help for usage."
+      return 2
     try
       run o
       return 0

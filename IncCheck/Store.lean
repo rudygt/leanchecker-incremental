@@ -28,4 +28,14 @@ def appendStore (path : System.FilePath) (keys : Array ByteArray) : IO Unit := d
       unless k.size == keySize do throw <| .userError s!"refusing to store a key of {k.size} bytes"
       h.write k
 
+/-- Atomically overwrite `path` with `keys`. -/
+def writeStore (path : System.FilePath) (keys : Array ByteArray) : IO Unit := do
+  if let some dir := path.parent then IO.FS.createDirAll dir
+  let tmp := path.addExtension "tmp"
+  IO.FS.withFile tmp .write fun h => do
+    for k in keys do
+      unless k.size == keySize do throw <| .userError s!"refusing to store a key of {k.size} bytes"
+      h.write k
+  IO.FS.rename tmp path
+
 end IncCheck

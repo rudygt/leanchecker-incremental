@@ -156,6 +156,12 @@ def main() -> None:
     if any(r.returncode != 1 for r in shards) or attacked.returncode != 1:
         failures += 1
 
+    parallel_cycle = ours("ShardA", "ShardB", "--no-store", "-j", "4")
+    print(f"the split cycle under parallel replay (-j 4): "
+          f"{'accepts' if parallel_cycle.returncode == 0 else 'rejects'}")
+    if parallel_cycle.returncode != 1:
+        failures += 1
+
     # `2^200 = 2^200` by literals, recorded with the default `LEAN_NAT_MAX_SIZE`, then checked with a limit of 8 bytes,
     # under which the kernel rejects the literals.
     store = WORK / "biglit.bin"
